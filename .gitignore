@@ -1,0 +1,27 @@
+# Virtual Environment
+venv/
+.venv/
+env/
+
+# Python Cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Model Weights & Video Files
+*.pt
+*.mp4
+*.avi
+*.mkv
+
+# Output Logs & Violation Captures
+violations/
+*.csv
+*.jpg
+*.png
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
