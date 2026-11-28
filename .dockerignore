@@ -1,0 +1,13 @@
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.mp4
+*.avi
+*.mkv
+*.pt
+*.csv
+violations/
+.git/
+.gitignore
+README.md

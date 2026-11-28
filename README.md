@@ -18,6 +18,14 @@ Sistem pemantauan lalu lintas cerdas setara Electronic Traffic Law Enforcement (
 * Koneksi internet saat eksekusi pertama (untuk mengunduh bobot model `yolov8m.pt` dan model `EasyOCR`)
 * Video input beresolusi `1920x1080` dengan sudut kamera statis menghadap lurus ke ruas jalan
 
+## Menjalankan Menggunakan Docker
+
+1. Pastikan **Docker Desktop** sudah berjalan di perangkat Anda.
+2. Letakkan file `video.mp4` di direktori utama proyek.
+3. Build image dan jalankan container:
+   ```bash
+   docker compose up --build
+   
 ## Instalasi
 
 1. **Clone repositori ini:**

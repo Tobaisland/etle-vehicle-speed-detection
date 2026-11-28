@@ -1,0 +1,6 @@
+services:
+  etle-detector:
+    build: .
+    container_name: etle-speed-detection
+    volumes:
+      - .:/app
