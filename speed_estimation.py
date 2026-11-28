@@ -3,6 +3,7 @@ import re
 import csv
 import json
 import math
+import time
 from datetime import datetime
 from collections import defaultdict, deque
 
@@ -54,13 +55,18 @@ MIN_PLAUSIBLE_KPH = 1
 
 SPEED_GREEN = 60
 SPEED_YELLOW = 100
+SPEED_HEAVY_MAX = 80          # Batas kecepatan maksimal Bus & Truck (km/h)
+SPEED_MIN_FAST_LANE = 40      # Batas kecepatan minimal di lajur cepat saat lancar (km/h)
 
 # Parameter Deteksi Pelanggaran E-TLE
-RESTRICTED_HEAVY_LANES_L = {NUM_LANES_LEFT - 1}  # Lajur cepat sisi kiri
-RESTRICTED_HEAVY_LANES_R = {0}                   # Lajur cepat sisi kanan
+FAST_LANES_L = {NUM_LANES_LEFT - 1}              # Lajur paling kanan di sisi kiri
+FAST_LANES_R = {0}                               # Lajur paling kiri di sisi kanan
+RESTRICTED_HEAVY_LANES_L = {NUM_LANES_LEFT - 1}  # Lajur terlarang Bus/Truck sisi kiri
+RESTRICTED_HEAVY_LANES_R = {0}                   # Lajur terlarang Bus/Truck sisi kanan
 WRONG_WAY_MIN_DISP_PX = 18                       # Ambang pergeseran BEV Y (px)
 VIRTUAL_LOOP_Y_RANGE_M = (25.0, 35.0)            # Zona virtual loop (meter)
-VIRTUAL_LOOP_MAX_STOP_SEC = 3.0                  # Maksimal waktu berhenti di loop (detik)
+VIRTUAL_LOOP_MAX_STOP_SEC = 3.0                  # Maksimal berhenti di virtual loop (detik)
+ILLEGAL_STOP_MAX_SEC = 5.0                       # Maksimal berhenti di badan jalan saat lancar (detik)
 COUNTING_LINE_Y_M = 35.0                         # Posisi garis hitung lalu lintas (meter)
 TAILGATE_MIN_GAP_M = 8.0                         # Jarak aman minimal antar kendaraan (meter)
 TAILGATE_MIN_HEADWAY_S = 1.0                     # Time headway minimal (detik)
@@ -141,12 +147,51 @@ def speed_color(kph):
         return (0, 50, 255)
 
 
-def draw_label(frame, text, pos, color, font_scale=0.55, thickness=2):
+def detect_vehicle_color(frame, box):
+    """Deteksi warna dominan bodi kendaraan menggunakan ruang warna HSV."""
+    x1, y1, x2, y2 = map(int, box)
+    w = x2 - x1
+    h = y2 - y1
+    if w <= 8 or h <= 8:
+        return "Unknown"
+
+    cx1 = max(0, x1 + int(w * 0.25))
+    cx2 = min(frame.shape[1], x2 - int(w * 0.25))
+    cy1 = max(0, y1 + int(h * 0.20))
+    cy2 = min(frame.shape[0], y1 + int(h * 0.65))
+    roi = frame[cy1:cy2, cx1:cx2]
+    if roi.size == 0:
+        return "Unknown"
+
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    h_med = float(np.median(hsv[:, :, 0]))
+    s_med = float(np.median(hsv[:, :, 1]))
+    v_med = float(np.median(hsv[:, :, 2]))
+
+    if v_med < 60:
+        return "Hitam"
+    if s_med < 45:
+        if v_med > 175:
+            return "Putih"
+        return "Abu/Silver"
+
+    if h_med < 10 or h_med >= 165:
+        return "Merah"
+    if 10 <= h_med < 32:
+        return "Kuning"
+    if 32 <= h_med < 85:
+        return "Hijau"
+    if 85 <= h_med < 135:
+        return "Biru"
+    return "Lainnya"
+
+
+def draw_label(frame, text, pos, color, font_scale=0.48, thickness=1):
     x, y = int(pos[0]), int(pos[1])
     (tw, th), baseline = cv2.getTextSize(
-        text, cv2.FONT_HERSHEY_DUPLEX, font_scale, thickness
+        text, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness
     )
-    pad = 4
+    pad = 3
     cv2.rectangle(
         frame,
         (x - pad, y - th - pad),
@@ -158,7 +203,7 @@ def draw_label(frame, text, pos, color, font_scale=0.55, thickness=2):
         frame,
         text,
         (x, y),
-        cv2.FONT_HERSHEY_DUPLEX,
+        cv2.FONT_HERSHEY_SIMPLEX,
         font_scale,
         color,
         thickness,
@@ -166,62 +211,63 @@ def draw_label(frame, text, pos, color, font_scale=0.55, thickness=2):
     )
 
 
-def draw_hud_dashboard(frame, traffic_counts, active_vehicles, total_violations):
-    h, w = frame.shape[:2]
-    panel_w, panel_h = 370, 205
-    x1 = w - panel_w - 15
-    y1 = 15
+def get_density_status(active_vehicles):
+    if active_vehicles < 8:
+        return "LANCAR", (0, 230, 0)
+    elif active_vehicles <= 16:
+        return "PADAT", (0, 200, 255)
+    return "MACET", (0, 50, 255)
+
+
+def draw_hud_dashboard(
+    frame, traffic_counts, active_vehicles, avg_live_kph, total_violations
+):
+    """Mini HUD Dashboard ringkas di pojok kanan atas agar tidak menutupi video."""
+    _, w = frame.shape[:2]
+    panel_w, panel_h = 250, 108
+    x1 = w - panel_w - 10
+    y1 = 10
 
     overlay = frame.copy()
     cv2.rectangle(overlay, (x1, y1), (x1 + panel_w, y1 + panel_h), (15, 15, 15), -1)
-    cv2.addWeighted(overlay, 0.78, frame, 0.22, 0, frame)
-    cv2.rectangle(frame, (x1, y1), (x1 + panel_w, y1 + panel_h), (0, 200, 255), 2)
+    cv2.addWeighted(overlay, 0.65, frame, 0.35, 0, frame)
+    cv2.rectangle(frame, (x1, y1), (x1 + panel_w, y1 + panel_h), (0, 200, 255), 1)
 
-    if active_vehicles < 8:
-        density_label, density_color = "LANCAR", (0, 230, 0)
-    elif active_vehicles <= 16:
-        density_label, density_color = "PADAT", (0, 200, 255)
-    else:
-        density_label, density_color = "MACET", (0, 50, 255)
+    density_label, density_color = get_density_status(active_vehicles)
 
     left_total = sum(traffic_counts["LEFT"].values())
     right_total = sum(traffic_counts["RIGHT"].values())
+    tot_car = traffic_counts["LEFT"]["Car"] + traffic_counts["RIGHT"]["Car"]
+    tot_mot = traffic_counts["LEFT"]["Motorcycle"] + traffic_counts["RIGHT"]["Motorcycle"]
+    tot_bus = traffic_counts["LEFT"]["Bus"] + traffic_counts["RIGHT"]["Bus"]
+    tot_trk = traffic_counts["LEFT"]["Truck"] + traffic_counts["RIGHT"]["Truck"]
 
     cv2.putText(
         frame,
-        "E-TLE TRAFFIC MONITOR",
-        (x1 + 12, y1 + 26),
-        cv2.FONT_HERSHEY_DUPLEX,
-        0.62,
-        (0, 200, 255),
+        f"E-TLE LIVE | {density_label}",
+        (x1 + 8, y1 + 17),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.43,
+        density_color,
         1,
         cv2.LINE_AA,
     )
-    cv2.line(frame, (x1 + 10, y1 + 35), (x1 + panel_w - 10, y1 + 35), (90, 90, 90), 1)
+    cv2.line(frame, (x1 + 6, y1 + 23), (x1 + panel_w - 6, y1 + 23), (80, 80, 80), 1)
 
-    lines = [
-        (f"Arus Kiri / Kanan : {left_total} / {right_total} kend.", (235, 235, 235)),
-        (
-            f"Car: {traffic_counts['LEFT']['Car'] + traffic_counts['RIGHT']['Car']} | "
-            f"Motor: {traffic_counts['LEFT']['Motorcycle'] + traffic_counts['RIGHT']['Motorcycle']}",
-            (210, 210, 210),
-        ),
-        (
-            f"Bus: {traffic_counts['LEFT']['Bus'] + traffic_counts['RIGHT']['Bus']} | "
-            f"Truck: {traffic_counts['LEFT']['Truck'] + traffic_counts['RIGHT']['Truck']}",
-            (210, 210, 210),
-        ),
-        (f"Kepadatan Zona    : {density_label} ({active_vehicles} akt.)", density_color),
-        (f"Total Pelanggaran : {total_violations}", (0, 80, 255)),
+    rows = [
+        (f"Arus L/R : {left_total} / {right_total} (Akt: {active_vehicles})", (235, 235, 235)),
+        (f"C:{tot_car}  M:{tot_mot}  B:{tot_bus}  T:{tot_trk}", (210, 210, 210)),
+        (f"Avg Spd  : {avg_live_kph:.0f} km/h", (0, 220, 255)),
+        (f"Pelangg. : {total_violations}", (0, 90, 255)),
     ]
 
-    for idx, (text, col) in enumerate(lines):
+    for idx, (text, col) in enumerate(rows):
         cv2.putText(
             frame,
             text,
-            (x1 + 12, y1 + 60 + idx * 27),
-            cv2.FONT_HERSHEY_DUPLEX,
-            0.52,
+            (x1 + 8, y1 + 39 + idx * 18),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.40,
             col,
             1,
             cv2.LINE_AA,
@@ -244,7 +290,6 @@ def read_plate_text(reader, frame, box):
     if plate_roi.size == 0:
         return "UNREADABLE", None, False
 
-    # Upscale & CLAHE untuk memperjelas karakter pelat nomor kecil
     upscaled = cv2.resize(plate_roi, None, fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC)
     gray = cv2.cvtColor(upscaled, cv2.COLOR_BGR2GRAY)
     clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
@@ -288,6 +333,7 @@ def save_evidence(
     frame_idx,
     tid,
     cls_name,
+    veh_color,
     violation_type,
     kph,
     lane_num,
@@ -298,7 +344,6 @@ def save_evidence(
     key = (tid, violation_type)
 
     prev_score = best_evidence_scores.get(key, -1.0)
-    # Lewati jika sudah punya tangkapan dengan area lebih besar (kendaraan lebih dekat)
     if box_area <= prev_score * 1.15 and prev_score > 0:
         return
 
@@ -317,7 +362,7 @@ def save_evidence(
     info_lines = [
         f"TIME      : {timestamp}",
         f"VIOLATION : {violation_type}",
-        f"VEHICLE   : {cls_name} (ID: {tid})",
+        f"VEHICLE   : {cls_name} [{veh_color}] (ID: {tid})",
         f"SPEED     : {kph:.1f} km/h | LANE: {lane_num}",
         f"PLATE     : {plate_text}",
     ]
@@ -330,14 +375,14 @@ def save_evidence(
             line,
             (20, 35 + idx * 25),
             cv2.FONT_HERSHEY_DUPLEX,
-            0.58,
+            0.55,
             (0, 255, 255),
             1,
             cv2.LINE_AA,
         )
 
     if plate_roi is not None and plate_roi.size > 0:
-        thumb_w, thumb_h = 220, 110
+        thumb_w, thumb_h = 200, 95
         plate_thumb = cv2.resize(plate_roi, (thumb_w, thumb_h))
         tx1 = 10
         ty1 = 165
@@ -352,10 +397,10 @@ def save_evidence(
             )
 
     safe_plate = re.sub(r"[^A-Z0-9]", "_", plate_text)
-    # Hapus file bukti lama jika diperbarui dengan tangkapan jarak lebih dekat
     if key in violation_records_map:
         old_path = violation_records_map[key][-1]
-        if old_path != f"{VIOLATION_DIR}/ID{tid}_{violation_type}_{safe_plate}.jpg" and os.path.exists(old_path):
+        new_path = os.path.join(VIOLATION_DIR, f"ID{tid}_{violation_type}_{safe_plate}.jpg")
+        if old_path != new_path and os.path.exists(old_path):
             os.remove(old_path)
 
     filename = f"ID{tid}_{violation_type}_{safe_plate}.jpg"
@@ -367,6 +412,7 @@ def save_evidence(
         frame_idx,
         tid,
         cls_name,
+        veh_color,
         violation_type,
         round(kph, 1),
         lane_num,
@@ -381,18 +427,23 @@ def main():
     cap = cv2.VideoCapture(VIDEO_IN)
     if not cap.isOpened():
         raise FileNotFoundError(
-            f"Cannot open '{VIDEO_IN}'. Make sure it is in the same folder as this script."
+            f"Cannot open '{VIDEO_IN}'. Make sure the file or stream URL is valid."
         )
 
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    if fps <= 0 or fps > 120:
+        fps = 30.0
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
-    print(
-        f"Video: {width}x{height} @ {fps:.1f} fps | {total} frame "
-        f"({total / fps:.1f} s)"
-    )
+    if total > 0:
+        print(
+            f"Video: {width}x{height} @ {fps:.1f} fps | {total} frame "
+            f"({total / fps:.1f} s)"
+        )
+    else:
+        print(f"Live Stream: {width}x{height} @ {fps:.1f} fps")
 
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     out = cv2.VideoWriter(VIDEO_OUT, fourcc, fps / FRAME_SKIP, (width, height))
@@ -418,15 +469,18 @@ def main():
     print("EasyOCR loaded.")
 
     bev_history = defaultdict(lambda: deque(maxlen=HISTORY_LEN + 1))
+    screen_history = defaultdict(lambda: deque(maxlen=15))
     speed_smooth = defaultdict(lambda: deque(maxlen=HISTORY_LEN))
     track_frames = defaultdict(int)
     track_class = {}
+    track_color = {}
     track_max_kph = defaultdict(float)
     track_kph_sum = defaultdict(float)
     track_kph_cnt = defaultdict(int)
 
     track_start_side = {}
     loop_stop_seconds = defaultdict(float)
+    road_stop_seconds = defaultdict(float)
     lane_history = defaultdict(list)
     counted_ids = set()
     traffic_counts = {
@@ -438,6 +492,7 @@ def main():
     violation_records_map = {}
 
     frame_idx = 0
+    reconnect_attempts = 0
     dt = 1.0 / fps
     step_dt = dt * FRAME_SKIP
 
@@ -446,12 +501,23 @@ def main():
     while True:
         ret, frame = cap.read()
         if not ret:
+            if total <= 0 and reconnect_attempts < 5:
+                reconnect_attempts += 1
+                print(f"Stream terputus, mencoba hubungkan ulang ({reconnect_attempts}/5)...")
+                cap.release()
+                time.sleep(2)
+                cap = cv2.VideoCapture(VIDEO_IN)
+                continue
             break
+        reconnect_attempts = 0
 
         frame_idx += 1
         if frame_idx % 30 == 0:
-            pct = frame_idx / total * 100
-            print(f" {frame_idx}/{total} frames ({pct:.0f}%)")
+            if total > 0:
+                pct = frame_idx / total * 100
+                print(f" {frame_idx}/{total} frames ({pct:.0f}%)")
+            else:
+                print(f" {frame_idx} frames processed (LIVE)")
         if frame_idx % FRAME_SKIP != 0:
             continue
 
@@ -477,7 +543,7 @@ def main():
         )
 
         if results[0].boxes is None or results[0].boxes.id is None:
-            draw_hud_dashboard(frame, traffic_counts, 0, len(violation_records_map))
+            draw_hud_dashboard(frame, traffic_counts, 0, 0.0, len(violation_records_map))
             out.write(frame)
             continue
 
@@ -485,10 +551,10 @@ def main():
         ids = results[0].boxes.id.int().cpu().numpy()
         clss = results[0].boxes.cls.int().cpu().numpy()
 
-        # Pass 1: Hitung posisi BEV, kecepatan, dan kelompokkan kendaraan per lajur untuk cek tailgating
         frame_vehicles = []
         lane_occupants = defaultdict(list)
         active_in_zone = 0
+        active_speeds = []
 
         for box, tid, cls_id in zip(boxes, ids, clss):
             tid = int(tid)
@@ -497,9 +563,14 @@ def main():
             track_class[tid] = cls_name
             track_frames[tid] += 1
 
+            if tid not in track_color or track_frames[tid] == 5:
+                track_color[tid] = detect_vehicle_color(frame, box)
+
             x1, y1, x2, y2 = box
             cx = (x1 + x2) / 2.0
             bottom_y = y2
+
+            screen_history[tid].append((int(cx), int(bottom_y)))
 
             use_left = cx < (width / 2 + 80)
             M_use = ML if use_left else MR
@@ -532,6 +603,8 @@ def main():
                         track_kph_sum[tid] += kph
                         track_kph_cnt[tid] += 1
                         track_max_kph[tid] = max(track_max_kph[tid], kph)
+                        if inside_zone:
+                            active_speeds.append(kph)
 
             max_lanes = NUM_LANES_LEFT if use_left else NUM_LANES_RIGHT
             lane_idx = int(max(0, min(max_lanes - 1, (bx / scale_use) // LANE_WIDTH_M)))
@@ -544,6 +617,7 @@ def main():
                 "box": box,
                 "tid": tid,
                 "cls_name": cls_name,
+                "veh_color": track_color[tid],
                 "use_left": use_left,
                 "bx": bx,
                 "by": by,
@@ -554,15 +628,17 @@ def main():
                 "lane_num": lane_num,
             })
 
+        density_status, _ = get_density_status(active_in_zone)
+        avg_live_kph = float(np.mean(active_speeds)) if active_speeds else 0.0
+
         # Identifikasi kendaraan yang melanggar jarak aman (Tailgating) per lajur
         tailgating_ids = set()
         for (is_left_side, _), occupants in lane_occupants.items():
             if len(occupants) < 2:
                 continue
-            # Urutkan dari kendaraan paling depan ke paling belakang sesuai arah arus
             occupants.sort(key=lambda item: item[1], reverse=is_left_side)
             for idx_occ in range(1, len(occupants)):
-                lead_tid, lead_by, _ = occupants[idx_occ - 1]
+                _, lead_by, _ = occupants[idx_occ - 1]
                 rear_tid, rear_by, rear_kph = occupants[idx_occ]
                 gap_m = abs(lead_by - rear_by) / BEV_SCALE
                 if rear_kph >= TAILGATE_MIN_SPEED_KPH:
@@ -570,11 +646,11 @@ def main():
                     if gap_m < TAILGATE_MIN_GAP_M or headway_s < TAILGATE_MIN_HEADWAY_S:
                         tailgating_ids.add(rear_tid)
 
-        # Pass 2: Evaluasi seluruh aturan pelanggaran & gambar anotasi
         for v in frame_vehicles:
             box = v["box"]
             tid = v["tid"]
             cls_name = v["cls_name"]
+            veh_color = v["veh_color"]
             use_left = v["use_left"]
             by = v["by"]
             inside_zone = v["inside_zone"]
@@ -641,31 +717,59 @@ def main():
                 loop_stop_seconds[tid] >= VIRTUAL_LOOP_MAX_STOP_SEC or is_uturn_loop
             )
 
-            # 4. Deteksi Berkendara Zig-Zag (Weaving)
+            # 4. Deteksi Berhenti Darurat / Parkir Liar di Badan Jalan saat Lancar
+            if (
+                inside_zone
+                and not in_virtual_loop
+                and density_status == "LANCAR"
+                and current_kph < 2.0
+            ):
+                road_stop_seconds[tid] += step_dt
+            else:
+                road_stop_seconds[tid] = 0.0
+            is_illegal_stop = road_stop_seconds[tid] >= ILLEGAL_STOP_MAX_SEC
+
+            # 5. Deteksi Berkendara Zig-Zag (Weaving)
             if inside_zone and track_frames[tid] >= MIN_TRACK_FRAMES:
                 if not lane_history[tid] or lane_history[tid][-1] != lane_num:
                     lane_history[tid].append(lane_num)
             is_weaving = len(set(lane_history[tid])) >= WEAVING_MIN_LANES
 
-            # 5. Deteksi Tailgating
+            # 6. Deteksi Tailgating
             is_tailgating = (
                 inside_zone
                 and track_frames[tid] >= MIN_TRACK_FRAMES
                 and tid in tailgating_ids
             )
 
+            # 7. Evaluasi Batas Kecepatan Atas (Umum vs Kendaraan Berat) & Bawah
             show_speed = kph is not None and track_frames[tid] >= MIN_TRACK_FRAMES
             measured_kph = kph if kph is not None else current_kph
-            active_violations = []
+            max_limit = SPEED_HEAVY_MAX if cls_name in ("Bus", "Truck") else SPEED_YELLOW
+            fast_lanes = FAST_LANES_L if use_left else FAST_LANES_R
 
-            if show_speed and kph > SPEED_YELLOW:
+            is_overspeed = show_speed and kph > max_limit
+            is_underspeed_fast = (
+                inside_zone
+                and show_speed
+                and density_status == "LANCAR"
+                and lane_idx in fast_lanes
+                and kph < SPEED_MIN_FAST_LANE
+            )
+
+            active_violations = []
+            if is_overspeed:
                 active_violations.append("OVERSPEED")
+            if is_underspeed_fast:
+                active_violations.append("UNDERSPEED_FAST_LANE")
             if is_wrong_way:
                 active_violations.append("WRONG_WAY")
             if is_lane_violation:
                 active_violations.append("LANE_VIOLATION")
             if is_loop_violation:
                 active_violations.append("LOOP_VIOLATION")
+            if is_illegal_stop:
+                active_violations.append("ILLEGAL_STOP")
             if is_tailgating:
                 active_violations.append("TAILGATING")
             if is_weaving:
@@ -680,6 +784,7 @@ def main():
                     frame_idx,
                     tid,
                     cls_name,
+                    veh_color,
                     v_type,
                     measured_kph,
                     lane_num,
@@ -693,6 +798,11 @@ def main():
             else:
                 color = (180, 180, 180)
 
+            # Gambar jejak lintasan kendaraan (Trajectory Trail)
+            if len(screen_history[tid]) >= 2:
+                pts_trail = np.array(screen_history[tid], dtype=np.int32).reshape((-1, 1, 2))
+                cv2.polylines(frame, [pts_trail], False, color, 1, cv2.LINE_AA)
+
             cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), color, 2)
 
             if show_speed:
@@ -703,38 +813,42 @@ def main():
             if active_violations:
                 label = f"{label} | {' & '.join(active_violations)}"
 
-            draw_label(frame, label, (x1, y1 - 6), color)
+            draw_label(frame, label, (x1, y1 - 5), color)
 
             if show_speed:
-                bar_max = SPEED_YELLOW
-                bar_frac = min(kph / bar_max, 1.0)
+                bar_frac = min(kph / max_limit, 1.0)
                 bar_len = int((x2 - x1) * bar_frac)
                 bar_y = int(y2) + 4
                 cv2.rectangle(
                     frame,
                     (int(x1), bar_y),
-                    (int(x1) + bar_len, bar_y + 5),
+                    (int(x1) + bar_len, bar_y + 4),
                     color,
                     -1,
                 )
 
         draw_hud_dashboard(
-            frame, traffic_counts, active_in_zone, len(violation_records_map)
+            frame,
+            traffic_counts,
+            active_in_zone,
+            avg_live_kph,
+            len(violation_records_map),
         )
 
+        # Legenda ringkas di pojok kiri bawah
         for i, (label, colour) in enumerate([
             ("< 60 km/h", (0, 230, 0)),
             ("60-100 km/h", (0, 200, 255)),
-            ("> 100 km/h / VIOLATION", (0, 50, 255)),
+            ("> Limit / VIOLATION", (0, 50, 255)),
         ]):
-            y_leg = height - 80 + i * 26
-            cv2.rectangle(frame, (12, y_leg - 14), (32, y_leg + 4), colour, -1)
+            y_leg = height - 54 + i * 19
+            cv2.rectangle(frame, (10, y_leg - 10), (24, y_leg + 2), colour, -1)
             cv2.putText(
                 frame,
                 label,
-                (38, y_leg),
-                cv2.FONT_HERSHEY_DUPLEX,
-                0.55,
+                (30, y_leg),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.42,
                 (230, 230, 230),
                 1,
                 cv2.LINE_AA,
@@ -749,7 +863,7 @@ def main():
     all_avg_speeds = []
     with open(LOG_CSV, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(["track_id", "class", "frames_tracked", "avg_kph", "max_kph"])
+        writer.writerow(["track_id", "class", "color", "frames_tracked", "avg_kph", "max_kph"])
         for tid in sorted(track_frames):
             if track_kph_cnt[tid] == 0:
                 continue
@@ -758,6 +872,7 @@ def main():
             writer.writerow([
                 tid,
                 track_class.get(tid, "Unknown"),
+                track_color.get(tid, "Unknown"),
                 track_frames[tid],
                 round(avg_kph, 1),
                 round(track_max_kph[tid], 1),
@@ -772,6 +887,7 @@ def main():
             "frame",
             "track_id",
             "class",
+            "color",
             "violation",
             "speed_kph",
             "lane",
@@ -783,7 +899,7 @@ def main():
 
     violation_breakdown = defaultdict(int)
     for row in sorted_violations:
-        violation_breakdown[row[4]] += 1
+        violation_breakdown[row[5]] += 1
 
     summary_data = {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
